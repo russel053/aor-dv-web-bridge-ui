@@ -122,7 +122,7 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
-    service.delete()
+    Ok(service.delete()?)
 }
 
 fn service_main(arguments: Vec<OsString>) {

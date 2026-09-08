@@ -50,11 +50,11 @@ mod win {
     const SERVICE_NAME: &str = "AorDvWebBridge";
     const TRAY_MESSAGE: u32 = WM_APP + 42;
     const TRAY_ID: u32 = 1;
-    const CMD_OPEN: u32 = 1001;
-    const CMD_START: u32 = 1002;
-    const CMD_RESTART: u32 = 1003;
-    const CMD_STOP: u32 = 1004;
-    const CMD_EXIT: u32 = 1005;
+    const CMD_OPEN: i32 = 1001;
+    const CMD_START: i32 = 1002;
+    const CMD_RESTART: i32 = 1003;
+    const CMD_STOP: i32 = 1004;
+    const CMD_EXIT: i32 = 1005;
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
@@ -167,7 +167,7 @@ mod win {
         }
     }
 
-    unsafe fn append(menu: *mut core::ffi::c_void, id: u32, text: &str) {
+    unsafe fn append(menu: *mut core::ffi::c_void, id: i32, text: &str) {
         let text = wide(text);
         AppendMenuW(menu, MF_STRING, id as usize, text.as_ptr());
     }
