@@ -6,13 +6,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$binary = Join-Path $projectRoot "target\release\aor-dv-web-bridge.exe"
-$trayBinary = Join-Path $projectRoot "target\release\aor-dv-web-bridge-tray.exe"
-if (-not (Test-Path $binary)) {
-    throw "Release binary not found. Run: cargo build --release"
-}
-if (-not (Test-Path $trayBinary)) {
-    throw "Tray binary not found. Run: cargo build --release"
+$packagedBinary = Join-Path $projectRoot "aor-dv-web-bridge.exe"
+$packagedTrayBinary = Join-Path $projectRoot "aor-dv-web-bridge-tray.exe"
+$sourceBinary = Join-Path $projectRoot "target\release\aor-dv-web-bridge.exe"
+$sourceTrayBinary = Join-Path $projectRoot "target\release\aor-dv-web-bridge-tray.exe"
+
+if ((Test-Path $packagedBinary) -and (Test-Path $packagedTrayBinary)) {
+    $binary = $packagedBinary
+    $trayBinary = $packagedTrayBinary
+} elseif ((Test-Path $sourceBinary) -and (Test-Path $sourceTrayBinary)) {
+    $binary = $sourceBinary
+    $trayBinary = $sourceTrayBinary
+} else {
+    throw "Backend/tray binaries not found. Extract a CI Windows package, or run: cargo build --release"
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -20,7 +26,12 @@ Copy-Item $binary (Join-Path $InstallDir "aor-dv-web-bridge.exe") -Force
 Copy-Item $trayBinary (Join-Path $InstallDir "aor-dv-web-bridge-tray.exe") -Force
 
 if ($Config -eq "") {
-    $Config = Join-Path $projectRoot "config.windows.toml.example"
+    $packagedConfig = Join-Path $projectRoot "config.toml"
+    if (Test-Path $packagedConfig) {
+        $Config = $packagedConfig
+    } else {
+        $Config = Join-Path $projectRoot "config.windows.toml.example"
+    }
 }
 Copy-Item $Config (Join-Path $InstallDir "config.toml") -Force
 

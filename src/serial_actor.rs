@@ -249,8 +249,7 @@ async fn serial_manager(
                             let _ = reply.send(Ok(()));
                         }
 
-                        let mut broken: Option<String> = None;
-                        loop {
+                        let broken = loop {
                             tokio::select! {
                                 maybe_req = requests.recv() => {
                                     let Some(req) = maybe_req else {
@@ -272,8 +271,7 @@ async fn serial_manager(
                                                 ExecResult::Done(result) => { let _ = req.reply.send(result); }
                                                 ExecResult::Broken(message) => {
                                                     let _ = req.reply.send(Err(message.clone()));
-                                                    broken = Some(message);
-                                                    break;
+                                                    break message;
                                                 }
                                             }
                                         }
@@ -282,23 +280,19 @@ async fn serial_manager(
                                 msg = line_rx.recv() => {
                                     match msg {
                                         Some(LineMessage::Line(line)) => { process_line(line, &state, &events).await; }
-                                        Some(LineMessage::Error(e)) => { broken = Some(format!("serial read failed: {e}")); break; }
-                                        Some(LineMessage::Eof) | None => { broken = Some("serial EOF".into()); break; }
+                                        Some(LineMessage::Error(e)) => break format!("serial read failed: {e}"),
+                                        Some(LineMessage::Eof) | None => break "serial EOF".to_string(),
                                     }
                                 }
                             }
-                        }
+                        };
                         reader.abort();
 
-                        if let Some(message) = broken {
-                            if !reconnect_armed {
-                                mark_disconnected(&state, &events, Some(message)).await;
-                                break 'session;
-                            }
-                            mark_reconnecting(&state, &events, &message, config.reconnect_delay).await;
-                        } else {
+                        if !reconnect_armed {
+                            mark_disconnected(&state, &events, Some(broken)).await;
                             break 'session;
                         }
+                        mark_reconnecting(&state, &events, &broken, config.reconnect_delay).await;
                     }
 
                     if !reconnect_armed {
