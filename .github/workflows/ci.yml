@@ -46,7 +46,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust 1.85
         uses: dtolnay/rust-toolchain@stable
@@ -110,7 +110,7 @@ jobs:
           ./scripts/ci/package-unix.sh "$BIN" "aor-dv-web-bridge-raspberry-pi-4-arm64" "Raspberry Pi 4 / Raspberry Pi OS 64-bit" 1
 
       - name: Upload native packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.id }}
           path: |
@@ -129,7 +129,7 @@ jobs:
 
     steps:
       - name: Download all package artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: release-assets
