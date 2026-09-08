@@ -1,0 +1,18 @@
+[server]
+bind = "0.0.0.0:8080"
+allow_raw = false
+ws_token = ""
+
+[serial]
+# Default only. The service never opens or validates this port at startup.
+path = "/dev/ttyUSB0"
+baud = 115200
+command_timeout_ms = 2500
+
+# Auto reconnect is armed only after a successful manual Connect from the Web UI.
+# A manual Disconnect cancels retries. Service startup still remains serial-idle.
+auto_reconnect = true
+reconnect_delay_ms = 1500
+
+[logging]
+level = "info"

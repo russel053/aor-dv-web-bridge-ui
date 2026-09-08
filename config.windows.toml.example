@@ -1,0 +1,14 @@
+[server]
+bind = "0.0.0.0:8080"
+allow_raw = false
+ws_token = ""
+
+[serial]
+path = "COM3"
+baud = 115200
+command_timeout_ms = 2500
+auto_reconnect = true
+reconnect_delay_ms = 1500
+
+[logging]
+level = "info"

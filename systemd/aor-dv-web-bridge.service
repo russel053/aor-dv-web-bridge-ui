@@ -1,0 +1,33 @@
+[Unit]
+Description=AOR AR-DV1/AR-DV3 Web Control Bridge
+Documentation=file:/opt/aor-dv-web-bridge/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aorbridge
+Group=dialout
+WorkingDirectory=/opt/aor-dv-web-bridge
+ExecStart=/opt/aor-dv-web-bridge/aor-dv-web-bridge --config /opt/aor-dv-web-bridge/config.toml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# Serial is NOT opened during daemon startup. The Web GUI explicitly connects/disconnects it.
+# Hardening. The process only needs network access and access to serial devices when requested.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# /dev/ttyUSB* access is granted through Group=dialout.
+# If your distribution's device permissions differ, adjust udev/group membership.
+
+[Install]
+WantedBy=multi-user.target
