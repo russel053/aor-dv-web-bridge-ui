@@ -475,3 +475,8 @@ For pushes and pull requests the workflow performs check/test/release builds and
 ## License
 
 See `LICENSE`.
+
+
+## Web GUI 語言
+
+支援 English、繁體中文、日本語即時切換，並使用 localStorage 記住選擇。
