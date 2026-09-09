@@ -249,8 +249,17 @@ async fn serial_manager(
                             let _ = reply.send(Ok(()));
                         }
 
+                        // Keep the top receiver status current without allowing background RX reads
+                        // to race with user commands. This timer lives inside the single serial actor:
+                        // any command/multiline read owns the serial stream until it completes, then
+                        // the poll timer is reset and resumes after a full interval.
+                        let mut status_poll = tokio::time::interval(config.status_poll_interval);
+                        status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        status_poll.tick().await; // consume the interval's immediate first tick
+
                         let broken = loop {
                             tokio::select! {
+                                biased;
                                 maybe_req = requests.recv() => {
                                     let Some(req) = maybe_req else {
                                         reader.abort();
@@ -267,7 +276,11 @@ async fn serial_manager(
                                             break 'session;
                                         }
                                         ManagerRequest::Command(req) => {
-                                            match execute_one(&mut write_half, &mut line_rx, &state, &events, &req.command, req.timeout).await {
+                                            let result = execute_one(&mut write_half, &mut line_rx, &state, &events, &req.command, req.timeout).await;
+                                            // A foreground command/read suspends automatic RX refresh.
+                                            // Restart the interval only after the command has fully completed.
+                                            status_poll.reset();
+                                            match result {
                                                 ExecResult::Done(result) => { let _ = req.reply.send(result); }
                                                 ExecResult::Broken(message) => {
                                                     let _ = req.reply.send(Err(message.clone()));
@@ -279,9 +292,27 @@ async fn serial_manager(
                                 }
                                 msg = line_rx.recv() => {
                                     match msg {
-                                        Some(LineMessage::Line(line)) => { process_line(line, &state, &events).await; }
+                                        Some(LineMessage::Line(line)) => { process_line(line, &state, &events, "serial_line").await; }
                                         Some(LineMessage::Error(e)) => break format!("serial read failed: {e}"),
                                         Some(LineMessage::Eof) | None => break "serial EOF".to_string(),
+                                    }
+                                }
+                                _ = status_poll.tick(), if config.status_poll_enabled => {
+                                    // `biased` gives queued foreground requests priority. Once a request
+                                    // starts, this branch cannot run until its complete response (including
+                                    // multiline 21/20 replies) has been consumed.
+                                    let poll_timeout = config.command_timeout.min(Duration::from_millis(1_200));
+                                    match execute_one_tagged(
+                                        &mut write_half,
+                                        &mut line_rx,
+                                        &state,
+                                        &events,
+                                        "RX",
+                                        poll_timeout,
+                                        "status_update",
+                                    ).await {
+                                        ExecResult::Done(_) => {}
+                                        ExecResult::Broken(message) => break message,
                                     }
                                 }
                             }
@@ -412,6 +443,21 @@ async fn execute_one<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    execute_one_tagged(write_half, line_rx, state, events, command, command_timeout, "serial_line").await
+}
+
+async fn execute_one_tagged<W>(
+    write_half: &mut W,
+    line_rx: &mut mpsc::Receiver<LineMessage>,
+    state: &Arc<RwLock<DeviceState>>,
+    events: &broadcast::Sender<SerialEvent>,
+    command: &str,
+    command_timeout: Duration,
+    event_kind: &'static str,
+) -> ExecResult
+where
+    W: AsyncWrite + Unpin,
+{
     if let Err(e) = write_half.write_all(command.as_bytes()).await {
         return ExecResult::Broken(format!("serial write failed: {e}"));
     }
@@ -448,7 +494,7 @@ where
 
         match message {
             LineMessage::Line(line) => {
-                let parsed = process_line(line, state, events).await;
+                let parsed = process_line(line, state, events, event_kind).await;
                 match parsed.result_code {
                     Some(10 | 11) => continue,
                     Some(21) => { lines.push(parsed); continue; }
@@ -479,13 +525,14 @@ async fn process_line(
     line: String,
     state: &Arc<RwLock<DeviceState>>,
     events: &broadcast::Sender<SerialEvent>,
+    event_kind: &'static str,
 ) -> ParsedLine {
     let parsed = parse_line(line);
     {
         let mut s = state.write().await;
         s.apply_line(&parsed);
     }
-    let _ = events.send(SerialEvent { kind: "serial_line", line: Some(parsed.clone()), message: None });
+    let _ = events.send(SerialEvent { kind: event_kind, line: Some(parsed.clone()), message: None });
     parsed
 }
 

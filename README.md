@@ -42,7 +42,7 @@ The GUI currently covers the major remote-control functions needed for daily use
 - TETRA controls where supported by the receiver model.
 - IF bandwidth, AGC, squelch and signal status.
 - DMR Color Code / Slot, NXDN RAN and P25 NAC.
-- Receiver status parsing (`RX`) and squelch-open event output (`LC`).
+- Receiver status parsing (`RX`) with automatic idle-time refresh, plus optional squelch-open event output (`LC`).
 - Memory channel read/select/write/delete.
 - Memory Bank list view for all 50 channels.
 - Inline Memory Bank batch editing with diff-only writes.
@@ -85,6 +85,43 @@ Examples:
 - AR-DV10 does not expose `TS` or `VS` in the supplied command summary.
 - AR-DV1 / AR-DV3 and AR-DV10 differ in GSSI Home Frequency handling.
 - Frequency limits and command availability are validated by model where known.
+
+
+### Automatic live receiver status
+
+After a user manually connects a receiver, the serial actor can refresh `RX` state automatically. This keeps the frequency, receive mode, S-meter/squelch and the top status area current without requiring repeated clicks on **Refresh RX**.
+
+The refresh is intentionally serialized with every other receiver operation:
+
+```text
+idle serial connection
+  ↓
+periodic RX status read
+  ↓
+WebSocket state update
+
+foreground command / Memory list / Search list / SD / GSSI read starts
+  ↓
+automatic RX polling pauses
+  ↓
+complete response is consumed (including multiline 21 → 20 replies)
+  ↓
+full poll interval elapses
+  ↓
+automatic RX polling resumes
+```
+
+This avoids interleaving a background `RX` query with another command response. Automatic status events update connected browsers but are not appended to the browser debug log, preventing the log from growing continuously.
+
+Configuration:
+
+```toml
+[serial]
+status_poll_enabled = true
+status_poll_interval_ms = 750
+```
+
+The interval is clamped to a minimum of 250 ms. A longer interval can be used if scan/search performance is more important than UI update latency. The service still does not open the serial port at startup; polling begins only after a successful manual **Connect Device**.
 
 ## Serial lifecycle and automatic reconnect
 
@@ -140,6 +177,8 @@ baud = 115200
 command_timeout_ms = 2500
 auto_reconnect = true
 reconnect_delay_ms = 1500
+status_poll_enabled = true
+status_poll_interval_ms = 750
 
 [logging]
 level = "info"
