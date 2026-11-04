@@ -12,8 +12,6 @@ pub struct Config {
     pub command_timeout: Duration,
     pub auto_reconnect: bool,
     pub reconnect_delay: Duration,
-    pub status_poll_enabled: bool,
-    pub status_poll_interval: Duration,
     pub log_level: String,
 }
 
@@ -41,8 +39,6 @@ struct SerialConfig {
     command_timeout_ms: u64,
     auto_reconnect: bool,
     reconnect_delay_ms: u64,
-    status_poll_enabled: bool,
-    status_poll_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,8 +65,6 @@ impl Default for SerialConfig {
             command_timeout_ms: 2_500,
             auto_reconnect: true,
             reconnect_delay_ms: 1_500,
-            status_poll_enabled: true,
-            status_poll_interval_ms: 750,
         }
     }
 }
@@ -116,8 +110,6 @@ impl Config {
             command_timeout: Duration::from_millis(raw.serial.command_timeout_ms),
             auto_reconnect: raw.serial.auto_reconnect,
             reconnect_delay: Duration::from_millis(raw.serial.reconnect_delay_ms.max(250)),
-            status_poll_enabled: raw.serial.status_poll_enabled,
-            status_poll_interval: Duration::from_millis(raw.serial.status_poll_interval_ms.max(250)),
             log_level,
         })
     }

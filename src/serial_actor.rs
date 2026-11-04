@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    model::{detect_model, DeviceModel},
+    model::DeviceModel,
     protocol::{is_success_code, is_terminal_code, parse_line, DeviceState, ParsedLine},
 };
 use serde::Serialize;
@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{broadcast, mpsc, oneshot, RwLock},
-    time::{timeout, Instant},
+    time::{timeout_at, Instant},
 };
 use tokio_serial::{available_ports, DataBits, FlowControl, Parity, SerialPortBuilderExt, SerialPortType, StopBits};
 use tracing::{info, warn};
@@ -244,22 +244,14 @@ async fn serial_manager(
                         let (line_tx, mut line_rx) = mpsc::channel(256);
                         let reader = tokio::spawn(reader_loop(read_half, line_tx));
 
-                        bootstrap(&mut write_half, &mut line_rx, &state, &events, config.command_timeout).await;
+                        let mut recovery = None;
+                        bootstrap(&mut write_half, &mut line_rx, &mut recovery, &state, &events, config.command_timeout).await;
                         if let Some(reply) = initial_reply.take() {
                             let _ = reply.send(Ok(()));
                         }
 
-                        // Keep the top receiver status current without allowing background RX reads
-                        // to race with user commands. This timer lives inside the single serial actor:
-                        // any command/multiline read owns the serial stream until it completes, then
-                        // the poll timer is reset and resumes after a full interval.
-                        let mut status_poll = tokio::time::interval(config.status_poll_interval);
-                        status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        status_poll.tick().await; // consume the interval's immediate first tick
-
                         let broken = loop {
                             tokio::select! {
-                                biased;
                                 maybe_req = requests.recv() => {
                                     let Some(req) = maybe_req else {
                                         reader.abort();
@@ -276,11 +268,7 @@ async fn serial_manager(
                                             break 'session;
                                         }
                                         ManagerRequest::Command(req) => {
-                                            let result = execute_one(&mut write_half, &mut line_rx, &state, &events, &req.command, req.timeout).await;
-                                            // A foreground command/read suspends automatic RX refresh.
-                                            // Restart the interval only after the command has fully completed.
-                                            status_poll.reset();
-                                            match result {
+                                            match execute_one(&mut write_half, &mut line_rx, &mut recovery, &state, &events, &req.command, req.timeout).await {
                                                 ExecResult::Done(result) => { let _ = req.reply.send(result); }
                                                 ExecResult::Broken(message) => {
                                                     let _ = req.reply.send(Err(message.clone()));
@@ -292,27 +280,11 @@ async fn serial_manager(
                                 }
                                 msg = line_rx.recv() => {
                                     match msg {
-                                        Some(LineMessage::Line(line)) => { process_line(line, &state, &events, "serial_line").await; }
+                                        Some(LineMessage::Line(line)) => {
+                                            process_idle_line(line, &state, &events, &mut recovery).await;
+                                        }
                                         Some(LineMessage::Error(e)) => break format!("serial read failed: {e}"),
                                         Some(LineMessage::Eof) | None => break "serial EOF".to_string(),
-                                    }
-                                }
-                                _ = status_poll.tick(), if config.status_poll_enabled => {
-                                    // `biased` gives queued foreground requests priority. Once a request
-                                    // starts, this branch cannot run until its complete response (including
-                                    // multiline 21/20 replies) has been consumed.
-                                    let poll_timeout = config.command_timeout.min(Duration::from_millis(1_200));
-                                    match execute_one_tagged(
-                                        &mut write_half,
-                                        &mut line_rx,
-                                        &state,
-                                        &events,
-                                        "RX",
-                                        poll_timeout,
-                                        "status_update",
-                                    ).await {
-                                        ExecResult::Done(_) => {}
-                                        ExecResult::Broken(message) => break message,
                                     }
                                 }
                             }
@@ -432,9 +404,37 @@ enum ExecResult {
     Broken(String),
 }
 
+#[derive(Clone, Copy)]
+struct Recovery {
+    probe: &'static str,
+    sent: bool,
+}
+
+impl Recovery {
+    fn after(command: &str) -> Self {
+        // A reply to the old command must not also identify the new probe.
+        let probe = if command.starts_with("VR") { "RX" } else { "VR" };
+        Self { probe, sent: false }
+    }
+
+    fn matches(self, line: &ParsedLine) -> bool {
+        self.sent && line.result_code == Some(20) && match self.probe {
+            "RX" => line.payload.starts_with("RX "),
+            _ => line.payload.strip_prefix("VR").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())),
+        }
+    }
+}
+
+async fn write_command<W: AsyncWrite + Unpin>(writer: &mut W, command: &str) -> Result<(), String> {
+    writer.write_all(command.as_bytes()).await.map_err(|e| format!("serial write failed: {e}"))?;
+    writer.write_all(b"\r").await.map_err(|e| format!("serial write failed: {e}"))?;
+    writer.flush().await.map_err(|e| format!("serial flush failed: {e}"))
+}
+
 async fn execute_one<W>(
     write_half: &mut W,
     line_rx: &mut mpsc::Receiver<LineMessage>,
+    recovery: &mut Option<Recovery>,
     state: &Arc<RwLock<DeviceState>>,
     events: &broadcast::Sender<SerialEvent>,
     command: &str,
@@ -443,68 +443,78 @@ async fn execute_one<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    execute_one_tagged(write_half, line_rx, state, events, command, command_timeout, "serial_line").await
-}
-
-async fn execute_one_tagged<W>(
-    write_half: &mut W,
-    line_rx: &mut mpsc::Receiver<LineMessage>,
-    state: &Arc<RwLock<DeviceState>>,
-    events: &broadcast::Sender<SerialEvent>,
-    command: &str,
-    command_timeout: Duration,
-    event_kind: &'static str,
-) -> ExecResult
-where
-    W: AsyncWrite + Unpin,
-{
-    if let Err(e) = write_half.write_all(command.as_bytes()).await {
-        return ExecResult::Broken(format!("serial write failed: {e}"));
-    }
-    if let Err(e) = write_half.write_all(b"\r").await {
-        return ExecResult::Broken(format!("serial write failed: {e}"));
-    }
-    if let Err(e) = write_half.flush().await {
-        return ExecResult::Broken(format!("serial flush failed: {e}"));
+    // A timed-out command may never reply, or may return a bare 20 late.
+    // Place an identifiable read-only query after it on the ordered serial
+    // stream. Only its own status-bearing terminal response restores sync.
+    if let Some(sync) = recovery {
+        let deadline = Instant::now() + command_timeout;
+        if !sync.sent {
+            if let Err(e) = write_command(write_half, sync.probe).await {
+                return ExecResult::Broken(e);
+            }
+            sync.sent = true;
+        }
+        loop {
+            if Instant::now() >= deadline { break; }
+            match timeout_at(deadline, line_rx.recv()).await {
+                Ok(Some(LineMessage::Line(line))) => {
+                    let parsed = process_line(line, state, events).await;
+                    if sync.matches(&parsed) {
+                        let fulfilled = command == sync.probe;
+                        *recovery = None;
+                        if fulfilled {
+                            return ExecResult::Done(Ok(CommandResponse {
+                                command: command.into(), terminal_code: Some(20), ok: true, lines: vec![parsed],
+                            }));
+                        }
+                        break;
+                    }
+                }
+                Ok(Some(LineMessage::Error(e))) => return ExecResult::Broken(format!("serial read failed: {e}")),
+                Ok(Some(LineMessage::Eof)) | Ok(None) => return ExecResult::Broken("serial EOF".into()),
+                Err(_) => break,
+            }
+        }
+        if recovery.is_some() {
+            return ExecResult::Done(Err("command not sent: waiting for receiver to resynchronize; reconnect if it stays silent".into()));
+        }
     }
 
     let deadline = Instant::now() + command_timeout;
+    if let Err(e) = write_command(write_half, command).await {
+        return ExecResult::Broken(e);
+    }
     let mut lines = Vec::new();
-    let mut terminal_code = None;
 
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            let mut s = state.write().await;
-            s.device_responsive = false;
-            s.last_error = Some(format!("command timeout: {command}"));
-            return ExecResult::Done(Err(format!("timeout waiting for response to {command}")));
+        if Instant::now() >= deadline {
+            break;
         }
-        let remaining = deadline - now;
-        let message = match timeout(remaining, line_rx.recv()).await {
+        let message = match timeout_at(deadline, line_rx.recv()).await {
             Ok(Some(message)) => message,
             Ok(None) => return ExecResult::Broken("serial reader stopped".into()),
-            Err(_) => {
-                let mut s = state.write().await;
-                s.device_responsive = false;
-                s.last_error = Some(format!("command timeout: {command}"));
-                return ExecResult::Done(Err(format!("timeout waiting for response to {command}")));
-            }
+            Err(_) => break,
         };
 
         match message {
             LineMessage::Line(line) => {
-                let parsed = process_line(line, state, events, event_kind).await;
+                let parsed = process_line(line, state, events).await;
                 match parsed.result_code {
                     Some(10 | 11) => continue,
                     Some(21) => { lines.push(parsed); continue; }
                     Some(code) if is_terminal_code(code) => {
-                        terminal_code = Some(code);
                         lines.push(parsed);
-                        break;
+                        return ExecResult::Done(Ok(CommandResponse {
+                            command: command.to_string(), lines, terminal_code: Some(code), ok: is_success_code(code),
+                        }));
                     }
                     Some(_) => lines.push(parsed),
-                    None => { lines.push(parsed); break; }
+                    None => {
+                        lines.push(parsed);
+                        return ExecResult::Done(Ok(CommandResponse {
+                            command: command.to_string(), lines, terminal_code: None, ok: true,
+                        }));
+                    }
                 }
             }
             LineMessage::Eof => return ExecResult::Broken("serial EOF".into()),
@@ -512,33 +522,43 @@ where
         }
     }
 
-    let ok = terminal_code.map(is_success_code).unwrap_or(true);
-    ExecResult::Done(Ok(CommandResponse {
-        command: command.to_string(),
-        lines,
-        terminal_code,
-        ok,
-    }))
+    *recovery = Some(Recovery::after(command));
+    let mut s = state.write().await;
+    s.device_responsive = false;
+    s.last_error = Some(format!("command timeout: {command}"));
+    ExecResult::Done(Err(format!("timeout waiting for response to {command}")))
+}
+
+async fn process_idle_line(
+    line: String,
+    state: &Arc<RwLock<DeviceState>>,
+    events: &broadcast::Sender<SerialEvent>,
+    recovery: &mut Option<Recovery>,
+) {
+    let parsed = process_line(line, state, events).await;
+    if recovery.is_some_and(|sync| sync.matches(&parsed)) {
+        *recovery = None;
+    }
 }
 
 async fn process_line(
     line: String,
     state: &Arc<RwLock<DeviceState>>,
     events: &broadcast::Sender<SerialEvent>,
-    event_kind: &'static str,
 ) -> ParsedLine {
     let parsed = parse_line(line);
     {
         let mut s = state.write().await;
         s.apply_line(&parsed);
     }
-    let _ = events.send(SerialEvent { kind: event_kind, line: Some(parsed.clone()), message: None });
+    let _ = events.send(SerialEvent { kind: "serial_line", line: Some(parsed.clone()), message: None });
     parsed
 }
 
 async fn bootstrap<W>(
     write_half: &mut W,
     line_rx: &mut mpsc::Receiver<LineMessage>,
+    recovery: &mut Option<Recovery>,
     state: &Arc<RwLock<DeviceState>>,
     events: &broadcast::Sender<SerialEvent>,
     default_timeout: Duration,
@@ -546,32 +566,26 @@ async fn bootstrap<W>(
     W: AsyncWrite + Unpin,
 {
     let short = default_timeout.min(Duration::from_millis(1_500));
-    let re = execute_one(write_half, line_rx, state, events, "RE1", short).await;
+    let re = execute_one(write_half, line_rx, recovery, state, events, "RE1", short).await;
     if !matches!(re, ExecResult::Done(Ok(_))) { return; }
-
-    if let ExecResult::Done(Ok(resp)) = execute_one(write_half, line_rx, state, events, "WI", short).await {
-        for line in resp.lines {
-            let model = detect_model(&line.payload);
-            if model != DeviceModel::Unknown { state.write().await.model = model; }
+    for command in ["WI", "VR", "RX", "SD PST"] {
+        let result = execute_one(write_half, line_rx, recovery, state, events, command, short).await;
+        if matches!(result, ExecResult::Broken(_)) || recovery.is_some_and(|r| r.sent) {
+            return;
         }
     }
-    let _ = execute_one(write_half, line_rx, state, events, "VR", short).await;
-    let _ = execute_one(write_half, line_rx, state, events, "RX", short).await;
-    let _ = execute_one(write_half, line_rx, state, events, "SD PST", short).await;
     let model = state.read().await.model;
     let mut commands = vec!["ST", "SH", "IF", "AC", "CC", "OT", "NC", "PC"];
     if model.supports_audio_gain() { commands.insert(0, "AG"); }
-    for command in commands {
-        let _ = execute_one(write_half, line_rx, state, events, command, short).await;
-    }
-    if model.supports_tetra_slot() {
-        let _ = execute_one(write_half, line_rx, state, events, "TS", short).await;
-    }
+    if model.supports_tetra_slot() { commands.push("TS"); }
     if model.supports_gssi() {
-        // DV3 GSSI behavior follows DV1: SNG is supported and Home frequency is automatic.
-        let _ = execute_one(write_half, line_rx, state, events, "TK SNG", short).await;
-        if model == DeviceModel::Dv10 {
-            let _ = execute_one(write_half, line_rx, state, events, "TK HOM", short).await;
+        commands.push("TK SNG");
+        if model == DeviceModel::Dv10 { commands.push("TK HOM"); }
+    }
+    for command in commands {
+        let result = execute_one(write_half, line_rx, recovery, state, events, command, short).await;
+        if matches!(result, ExecResult::Broken(_)) || recovery.is_some_and(|r| r.sent) {
+            return;
         }
     }
 }
@@ -613,4 +627,107 @@ async fn mark_disconnected(
         line: None,
         message,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_reply_cannot_confirm_the_next_command() {
+        let state = Arc::new(RwLock::new(DeviceState::new("mock".into(), 115_200)));
+        let (events, _) = broadcast::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut written = Vec::new();
+        let mut recovery = None;
+        let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "RX", Duration::ZERO).await;
+        assert!(matches!(result, ExecResult::Done(Err(_))));
+
+        for line in ["20RX VFA RF0433.12500", "20", "10VR1.0", "21VR1.0"] {
+            tx.send(LineMessage::Line(line.into())).await.unwrap();
+        }
+        for _ in 0..2 {
+            let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "RF0145.50000", Duration::from_millis(1)).await;
+            assert!(matches!(result, ExecResult::Done(Err(_))));
+            assert_eq!(written, b"RX\rVR\r");
+        }
+        process_idle_line("20VR1.0".into(), &state, &events, &mut recovery).await;
+        assert!(recovery.is_none());
+        tx.send(LineMessage::Line("40".into())).await.unwrap();
+        let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "RF0145.50000", Duration::from_secs(1)).await;
+        assert!(matches!(result, ExecResult::Done(Ok(resp)) if !resp.ok && resp.terminal_code == Some(40)));
+        assert_eq!(written, b"RX\rVR\rRF0145.50000\r");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_resumes_queries_after_a_recoverable_timeout() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let state = Arc::new(RwLock::new(DeviceState::new("mock".into(), 115_200)));
+        let (events, _) = broadcast::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut host, radio) = tokio::io::duplex(128);
+        let device = tokio::spawn(async move {
+            let mut commands = Vec::new();
+            let mut reader = BufReader::new(radio);
+            let mut data = Vec::new();
+            while reader.read_until(b'\r', &mut data).await.unwrap() > 0 {
+                let cmd = String::from_utf8(std::mem::take(&mut data)).unwrap();
+                let cmd = cmd.trim_end().to_string();
+                let response = match cmd.as_str() {
+                    "ST" => None,
+                    "VR" => Some("20VR2504A"),
+                    _ => Some("20"),
+                };
+                if let Some(line) = response { tx.send(LineMessage::Line(line.into())).await.unwrap(); }
+                commands.push(cmd);
+            }
+            commands
+        });
+
+        let mut recovery = None;
+        bootstrap(&mut host, &mut rx, &mut recovery, &state, &events, Duration::from_millis(80)).await;
+        drop(host);
+        let commands = device.await.unwrap();
+        assert!(commands.windows(3).any(|c| c == ["ST", "VR", "SH"]));
+        assert_eq!(commands.last().map(String::as_str), Some("PC"));
+        assert!(recovery.is_none());
+    }
+
+    #[tokio::test]
+    async fn timed_out_version_query_requires_a_different_probe() {
+        let state = Arc::new(RwLock::new(DeviceState::new("mock".into(), 115_200)));
+        let (events, _) = broadcast::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut written = Vec::new();
+        let mut recovery = None;
+        let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "VR", Duration::ZERO).await;
+        assert!(matches!(result, ExecResult::Done(Err(_))));
+        for line in ["20VR2504A", "10RX VFA", "20RX VFA RF0145.50000"] {
+            tx.send(LineMessage::Line(line.into())).await.unwrap();
+        }
+        let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "RX", Duration::from_secs(1)).await;
+        assert!(matches!(result, ExecResult::Done(Ok(resp)) if resp.ok && resp.lines[0].raw == "20RX VFA RF0145.50000"));
+        assert_eq!(written, b"VR\rRX\r");
+    }
+
+    #[tokio::test]
+    async fn missing_recording_ack_recovers_with_a_matching_status_response() {
+        for action in ["SD REC", "SD REC/"] {
+            let state = Arc::new(RwLock::new(DeviceState::new("mock".into(), 115_200)));
+            let (events, _) = broadcast::channel(8);
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut written = Vec::new();
+            let mut recovery = None;
+            let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, action, Duration::ZERO).await;
+            assert!(matches!(result, ExecResult::Done(Err(_))));
+            for line in ["20", "20SD PST0", "10SD PST0", "20VR2504A", "20SD PST1"] {
+                tx.send(LineMessage::Line(line.into())).await.unwrap();
+            }
+            let result = execute_one(&mut written, &mut rx, &mut recovery, &state, &events, "SD PST", Duration::from_secs(1)).await;
+            assert!(matches!(result, ExecResult::Done(Ok(resp)) if resp.ok && resp.lines.len() == 1 && resp.lines[0].raw == "20SD PST1"));
+            assert!(recovery.is_none());
+            assert_eq!(written, format!("{action}\rVR\rSD PST\r").as_bytes());
+        }
+    }
 }

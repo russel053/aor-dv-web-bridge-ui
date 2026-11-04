@@ -10,10 +10,5 @@ command_timeout_ms = 2500
 auto_reconnect = true
 reconnect_delay_ms = 1500
 
-# Periodically read RX state after a manual Connect. Polling is serialized with
-# all other commands, so memory/search/SD/GSSI reads temporarily pause it.
-status_poll_enabled = true
-status_poll_interval_ms = 750
-
 [logging]
 level = "info"

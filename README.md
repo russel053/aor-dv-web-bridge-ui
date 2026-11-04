@@ -23,7 +23,7 @@ AR-DV1 / AR-DV3 / AR-DV10
 - Manual serial connect/disconnect from the Web GUI.
 - Serial-port discovery on Windows, Linux and macOS without opening the port.
 - Optional automatic reconnect after an already-connected USB serial device is momentarily disconnected.
-- Single serial command actor to prevent command/reply races between multiple WebSocket clients.
+- One serial command runs at a time. After a timeout, the bridge waits for an identifiable reply to a read-only query before sending the next command. If the receiver stays silent, disconnect and reconnect the serial session.
 - Result-code and multiline response handling (`20`, `21`, error result codes, asynchronous output).
 - Light, dark and system-following Web themes.
 - Responsive desktop/mobile GUI.
@@ -42,10 +42,10 @@ The GUI currently covers the major remote-control functions needed for daily use
 - TETRA controls where supported by the receiver model.
 - IF bandwidth, AGC, squelch and signal status.
 - DMR Color Code / Slot, NXDN RAN and P25 NAC.
-- Receiver status parsing (`RX`) with automatic idle-time refresh, plus optional squelch-open event output (`LC`).
+- Receiver status parsing (`RX`) and squelch-open event output (`LC`).
 - Memory channel read/select/write/delete.
 - Memory Bank list view for all 50 channels.
-- Inline Memory Bank batch editing with diff-only writes.
+- Inline Memory Bank batch editing with diff-only writes. Apply changes with the same bank selected that you loaded. Failed rows remain editable for retry, including when the requested MM3 commit fails.
 - Memory CSV import/export and Excel/Calc paste support.
 - Memory Bank copy and channel-range clear tools.
 - Search Bank read/write/start/delete.
@@ -85,43 +85,6 @@ Examples:
 - AR-DV10 does not expose `TS` or `VS` in the supplied command summary.
 - AR-DV1 / AR-DV3 and AR-DV10 differ in GSSI Home Frequency handling.
 - Frequency limits and command availability are validated by model where known.
-
-
-### Automatic live receiver status
-
-After a user manually connects a receiver, the serial actor can refresh `RX` state automatically. This keeps the frequency, receive mode, S-meter/squelch and the top status area current without requiring repeated clicks on **Refresh RX**.
-
-The refresh is intentionally serialized with every other receiver operation:
-
-```text
-idle serial connection
-  ↓
-periodic RX status read
-  ↓
-WebSocket state update
-
-foreground command / Memory list / Search list / SD / GSSI read starts
-  ↓
-automatic RX polling pauses
-  ↓
-complete response is consumed (including multiline 21 → 20 replies)
-  ↓
-full poll interval elapses
-  ↓
-automatic RX polling resumes
-```
-
-This avoids interleaving a background `RX` query with another command response. Automatic status events update connected browsers but are not appended to the browser debug log, preventing the log from growing continuously.
-
-Configuration:
-
-```toml
-[serial]
-status_poll_enabled = true
-status_poll_interval_ms = 750
-```
-
-The interval is clamped to a minimum of 250 ms. A longer interval can be used if scan/search performance is more important than UI update latency. The service still does not open the serial port at startup; polling begins only after a successful manual **Connect Device**.
 
 ## Serial lifecycle and automatic reconnect
 
@@ -177,8 +140,6 @@ baud = 115200
 command_timeout_ms = 2500
 auto_reconnect = true
 reconnect_delay_ms = 1500
-status_poll_enabled = true
-status_poll_interval_ms = 750
 
 [logging]
 level = "info"
@@ -360,7 +321,7 @@ Host-side USB audio capture (WASAPI on Windows, ALSA/PipeWire on Linux) is a sep
 
 Scanning/searching should be executed by the receiver's own engine. In particular, AR-DV3 documentation advises storing search/scan settings in the radio and starting operations such as `SS` / `MS` rather than stepping frequencies from the PC through repeated `RF` and status commands.
 
-The bridge follows this approach to avoid unnecessary serial round trips and degraded scanning speed.
+The bridge follows this approach to avoid unnecessary serial round trips and degraded scanning speed. Start a memory scan from the Memory tab by selecting a bank (00–39) and clicking **Scan Memory Bank (MS)**. The Search tab controls search banks and VFO search.
 
 ## WebSocket API overview
 

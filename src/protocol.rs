@@ -100,12 +100,18 @@ impl DeviceState {
             self.device_responsive = true;
         }
 
-        let detected = detect_model(&parsed.payload);
+        let payload = parsed.payload.trim();
+        // Stored records have their own RF, ST, MD and title fields.
+        if ["MA", "MX", "SE", "VI ", "MW", "OL", "TR", "SD DIR", "TK FAA", "TK GSA"]
+            .iter().any(|prefix| payload.starts_with(prefix))
+        {
+            return;
+        }
+        let detected = detect_model(payload);
         if detected != DeviceModel::Unknown {
             self.model = detected;
         }
 
-        let payload = parsed.payload.trim();
         if payload.starts_with("VR") && payload.len() > 2 {
             self.firmware = Some(payload.to_string());
         }
@@ -117,17 +123,13 @@ impl DeviceState {
         if let Some(v) = payload.strip_prefix("TK HOM") {
             if let Ok(freq) = v.trim().parse::<f64>() { self.gssi_home_frequency_mhz = Some(freq); }
         }
-        if let Some(pos) = payload.find("SD PST") {
-            let v = payload[pos + 6..].trim_start();
-            if let Some(ch) = v.chars().next() {
-                if let Some(n) = ch.to_digit(10) { self.sd_recording_state = Some(n as u8); }
-            }
-        } else if let Some(pos) = payload.find("SD ST") {
-            let v = payload[pos + 5..].trim_start();
-            if let Some(ch) = v.chars().next() {
-                if let Some(n) = ch.to_digit(10) { self.sd_recording_state = Some(n as u8); }
-            }
-        }
+        let status = recording_status(payload).or_else(|| {
+            // During recording an RX frame can start with mode modifiers
+            // (e.g. "RX AL1 SD PST1 VFA ..."). Ignore the free-form title.
+            payload.strip_prefix("RX ")?.split(" TT").next()?
+                .split_once("SD ").and_then(|(_, rest)| recording_status_value(rest))
+        });
+        if let Some(status) = status { self.sd_recording_state = Some(status); }
         for token in payload.split_ascii_whitespace() {
             self.apply_token(token);
         }
@@ -219,6 +221,15 @@ impl DeviceState {
     }
 }
 
+pub(crate) fn recording_status(payload: &str) -> Option<u8> {
+    recording_status_value(payload.strip_prefix("SD ")?)
+}
+
+fn recording_status_value(payload: &str) -> Option<u8> {
+    let value = payload.strip_prefix("PST").or_else(|| payload.strip_prefix("ST"))?;
+    value.split_ascii_whitespace().next()?.parse().ok()
+}
+
 pub fn parse_line(line: impl Into<String>) -> ParsedLine {
     let raw = line.into().trim_end_matches(|c| c == '\r' || c == '\n').to_string();
     let bytes = raw.as_bytes();
@@ -247,6 +258,44 @@ mod tests {
         let p = parse_line("20RX VFA RF0145.50000 ST012.50 MD070 LM1231\r\n");
         assert_eq!(p.result_code, Some(20));
         assert!(p.payload.starts_with("RX "));
+    }
+
+    #[test]
+    fn rx_recording_modifier_updates_state_but_cannot_confirm_an_sd_query() {
+        let mut state = DeviceState::new("mock".into(), 115_200);
+        let payload = "RX AL1 SD PST1 VFA RF0145.50000";
+        state.apply_line(&parse_line(payload));
+        assert_eq!(state.sd_recording_state, Some(1));
+        assert_eq!(recording_status(payload), None);
+        state.apply_line(&parse_line("RX MR0001 RF0145.50000 TTSD PST0"));
+        assert_eq!(state.sd_recording_state, Some(1));
+    }
+
+    #[test]
+    fn stored_records_do_not_retune_the_live_state() {
+        let mut s = DeviceState::new("mock".into(), 115_200);
+        s.apply_line(&parse_line("20RX VFA RF0145.50000 ST012.50 SH000.00 MD070"));
+        for record in [
+            "20MA0001 - - -",
+            "21MA0001 RF0433.12500 ST025.00 MD010 TTAR-DV3",
+            "21MX0001 MP0 RF0433.12500 ST025.00 SH005.00 MD010 PT0 TTAR-DV3",
+            "20SE00 SL0144.00000 SU0146.00000 ST005.00 SH003.00 MD010 TTSEARCH",
+            "20VI VFZ RF0433.12500 ST025.00 SH005.00 MD010",
+            "20OL02 RF0433.12500",
+            "20MW01 PT0 TTBANK",
+            "21TK FAA001 ID123 TTBOOKMARK",
+            "20TK GSA001 ID123 TTGROUP",
+        ] {
+            s.apply_line(&parse_line(record));
+            assert_eq!(s.last_line.as_deref(), Some(record));
+            assert_eq!(s.model, DeviceModel::Unknown);
+            assert_eq!(s.vfo.as_deref(), Some("A"));
+            assert_eq!(s.frequency_mhz, Some(145.5));
+            assert_eq!(s.step_khz, Some(12.5));
+            assert_eq!(s.step_adjust_khz, Some(0.0));
+            assert_eq!(s.demod.as_deref(), Some("070"));
+            assert_eq!(s.memory_title, None);
+        }
     }
 
     #[test]

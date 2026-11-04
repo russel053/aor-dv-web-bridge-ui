@@ -453,25 +453,27 @@ async fn process_request(req: WsRequest, ctx: &WsContext) -> Value {
                 return error_reply(id, "source and target bank must be different".into());
             }
             let source = match ctx.serial.execute(format!("MA{source_bank:02}")).await {
-                Ok(r) => r,
+                Ok(r) if r.ok => r,
+                Ok(_) => return error_reply(id, "receiver rejected the source bank read".into()),
                 Err(e) => return error_reply(id, format!("reading source bank failed: {e}")),
+            };
+            let fixed_size = ctx.state.read().await.model == crate::model::DeviceModel::Dv3;
+            let plan = match memory_copy_plan(
+                source.lines.iter().map(|line| line.payload.as_str()), source_bank, target_bank,
+                fixed_size, source.terminal_code == Some(20),
+            ) {
+                Ok(plan) => plan,
+                Err(e) => return error_reply(id, e),
             };
             let mut results = Vec::new();
             let mut ok_count = 0usize;
-            for line in source.lines {
-                let p = line.payload.trim();
-                if !p.starts_with("MX") || p.len() < 6 { continue; }
-                let ch = &p[4..6];
-                let command = if p.contains("---") {
-                    format!("MQ{target_bank:02}{ch}")
-                } else {
-                    format!("MX{target_bank:02}{}", &p[4..])
-                };
+            for (ch, command) in plan {
+                let deleting = command.starts_with("MQ");
                 match ctx.serial.execute(command).await {
                     Ok(response) => {
                         // MQ on an already-empty channel returns code 30; for a bank copy,
                         // that still means the target now matches the empty source channel.
-                        let semantic_ok = response.ok || (p.contains("---") && response.terminal_code == Some(30));
+                        let semantic_ok = response.ok || (deleting && response.terminal_code == Some(30));
                         if semantic_ok { ok_count += 1; }
                         results.push(json!({"channel":ch,"ok":semantic_ok,"response":response}));
                     },
@@ -635,12 +637,9 @@ async fn recording_action_reply(
     match ctx.serial.execute("SD PST").await {
         Ok(status) => {
             let state = ctx.state.read().await.clone();
-            let state_ok = match state.sd_recording_state {
-                Some(1) => expected_recording,
-                Some(0) => !expected_recording,
-                Some(3) => true,
-                _ => status.ok,
-            };
+            let reported = status.lines.iter().rev()
+                .find_map(|line| crate::protocol::recording_status(&line.payload));
+            let state_ok = status.ok && reported == Some(u8::from(expected_recording));
             json!({
                 "type":"recording_action_result",
                 "id":id,
@@ -665,6 +664,87 @@ async fn recording_action_reply(
 async fn state_reply(id: Option<String>, ctx: &WsContext) -> Value {
     let state = ctx.state.read().await.clone();
     json!({"type":"state","id":id,"state":state})
+}
+
+fn memory_copy_plan<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    source: u8,
+    target: u8,
+    fixed_size: bool,
+    read_complete: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let bank_prefix = format!("{source:02}");
+    let mut plan = Vec::new();
+    for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
+        let (record, is_mx) = if let Some(record) = line.strip_prefix("MX") {
+            (record, true)
+        } else if let Some(record) = line.strip_prefix("MA") {
+            (record, false)
+        } else {
+            return Err("unexpected record in source bank".into());
+        };
+        let record = record.strip_prefix(&bank_prefix).ok_or("unexpected bank in source response")?;
+        let ch = record.get(..2).filter(|ch| ch.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("invalid channel in source response")?;
+        if ch.parse::<usize>().ok() != Some(plan.len()) {
+            return Err("missing, duplicate or out-of-order channel in source bank".into());
+        }
+        let body = record[2..].trim();
+        let empty = body.bytes().all(|b| b == b'-' || b.is_ascii_whitespace())
+            && body.bytes().filter(|&b| b == b'-').count() >= 3;
+        let command = if empty {
+            format!("MQ{target:02}{ch}")
+        } else {
+            if !is_mx { return Err(format!("unrecognized MA record CH {ch}")); }
+            let has_frequency = body.split_ascii_whitespace()
+                .take_while(|field| !field.starts_with("TT"))
+                .filter_map(|field| field.strip_prefix("RF"))
+                .any(|rf| rf.parse::<f64>().is_ok_and(|mhz| mhz.is_finite() && mhz > 0.0));
+            if !has_frequency {
+                return Err(format!("invalid source record CH {ch}"));
+            }
+            format!("MX{target:02}{record}")
+        };
+        plan.push((ch.to_owned(), command));
+    }
+    // DV3 banks contain 50 channels. DV1 banks may be resized. A short list
+    // is usable only when the receiver explicitly terminated its MA response.
+    if plan.is_empty() || ((fixed_size || !read_complete) && plan.len() != 50) {
+        return Err("incomplete source bank response".into());
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod memory_copy_tests {
+    use super::memory_copy_plan;
+
+    #[test]
+    fn only_an_empty_record_deletes_and_partial_banks_do_not_copy() {
+        let mut lines: Vec<_> = (0..50).map(|ch| format!("MX00{ch:02} ---")).collect();
+        lines[0] = "MX0000 --------".into();
+        lines[1] = "MX0001 MP0 RF433.50000 MD070 PT0 TTWX---LOCAL".into();
+        let plan = memory_copy_plan(lines.iter().map(String::as_str), 0, 1, true, true).unwrap();
+        assert_eq!(plan[0].1, "MQ0100");
+        assert_eq!(plan[1].1, "MX0101 MP0 RF433.50000 MD070 PT0 TTWX---LOCAL");
+        lines[49] = lines[0].clone();
+        assert!(memory_copy_plan(lines.iter().map(String::as_str), 0, 1, true, true).is_err());
+        assert!(memory_copy_plan(lines[..49].iter().map(String::as_str), 0, 1, true, true).is_err());
+    }
+    #[test]
+    fn resized_bank_requires_contiguous_addresses_and_a_completed_read() {
+        let lines = ["MA0200 - - -", "MX0201 MP0 RF145.5 TT---", "MX0202 ---"];
+        let plan = memory_copy_plan(lines.into_iter(), 2, 4, false, true).unwrap();
+        assert_eq!(plan[0].1, "MQ0400");
+        assert_eq!(plan[1].1, "MX0401 MP0 RF145.5 TT---");
+        assert_eq!(plan[2].1, "MQ0402");
+        assert!(memory_copy_plan(lines.into_iter(), 2, 4, false, false).is_err());
+        assert!(memory_copy_plan(lines.into_iter(), 2, 4, true, true).is_err());
+        for bad in ["MA0202 - - -", "MX0301 ---", "MA0201 TT---", "unknown"] {
+            assert!(memory_copy_plan(["MA0200 ---", bad].into_iter(), 2, 4, false, true).is_err());
+        }
+    }
+
 }
 
 fn error_reply(id: Option<String>, message: String) -> Value {

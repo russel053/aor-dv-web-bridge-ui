@@ -1,6 +1,6 @@
 [package]
 name = "aor-dv-web-bridge"
-version = "0.13.1"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Cross-platform WebSocket to serial bridge for AOR AR-DV1 / AR-DV3 / AR-DV10 receivers"
