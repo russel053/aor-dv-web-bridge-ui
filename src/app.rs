@@ -31,6 +31,29 @@ where
     )));
     let serial = serial_actor::spawn(config.clone(), state.clone());
 
+    // Live RX poll: keeps S-meter / squelch / mode moving even when the receiver does not
+    // push LC events. Queued like any other command, so user commands are never starved.
+    {
+        let serial = serial.clone();
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(700));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let ready = {
+                    let s = state.read().await;
+                    s.serial_connected && s.device_responsive
+                };
+                // Yield the serial line: skip while any user operation is queued/running
+                // or finished within the last 1.5 s.
+                if ready && !serial.user_busy(std::time::Duration::from_millis(1500)) {
+                    let _ = serial.execute_poll("RX").await;
+                }
+            }
+        });
+    }
+
     let app_state = AppState {
         ws: WsContext {
             serial,

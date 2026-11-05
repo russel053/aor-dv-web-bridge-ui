@@ -258,7 +258,20 @@ async fn process_request(req: WsRequest, ctx: &WsContext) -> Value {
         }
         WsRequest::SetFrequency { id, mhz } => {
             let model = ctx.state.read().await.model;
-            from_builder(id, set_frequency(mhz, model), ctx).await
+            match set_frequency(mhz, model) {
+                Ok(command) => match execute_command(command, ctx).await {
+                    Ok(resp) => {
+                        // RF only returns a bare ack; re-read RX so squelch/S-meter/mode
+                        // reflect the new frequency instead of staying stuck on stale values.
+                        if resp.ok {
+                            let _ = ctx.serial.execute("RX").await;
+                        }
+                        command_reply(id, resp, ctx).await
+                    }
+                    Err(e) => error_reply(id, e),
+                },
+                Err(e) => error_reply(id, e),
+            }
         }
         WsRequest::SelectVfo { id, vfo } => from_builder(id, select_vfo(&vfo), ctx).await,
         WsRequest::SetStep { id, khz } => from_builder(id, set_step(khz), ctx).await,

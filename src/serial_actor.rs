@@ -4,7 +4,13 @@ use crate::{
     protocol::{is_success_code, is_terminal_code, parse_line, DeviceState, ParsedLine},
 };
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{broadcast, mpsc, oneshot, RwLock},
@@ -99,9 +105,41 @@ pub struct SerialHandle {
     tx: mpsc::Sender<ManagerRequest>,
     events: broadcast::Sender<SerialEvent>,
     default_timeout: Duration,
+    /// Number of user (non-poll) commands queued or running.
+    inflight: Arc<AtomicUsize>,
+    /// Unix ms of the last finished user command.
+    last_user_ms: Arc<AtomicU64>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    last_user_ms: Arc<AtomicU64>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.last_user_ms.store(now_ms(), Ordering::Relaxed);
+        self.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl SerialHandle {
+    /// True while a user command is queued/running or finished less than `quiet` ago.
+    /// The background RX poll uses this to yield the serial line to user operations.
+    pub fn user_busy(&self, quiet: Duration) -> bool {
+        self.inflight.load(Ordering::Relaxed) > 0
+            || now_ms().saturating_sub(self.last_user_ms.load(Ordering::Relaxed)) < quiet.as_millis() as u64
+    }
+
+    /// Background poll command: does not count as user activity.
+    pub async fn execute_poll(&self, command: impl Into<String>) -> Result<CommandResponse, String> {
+        self.send_command(command.into(), self.default_timeout).await
+    }
+
     pub async fn connect(&self, path: Option<String>, baud: Option<u32>) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -129,10 +167,16 @@ impl SerialHandle {
         command: impl Into<String>,
         command_timeout: Duration,
     ) -> Result<CommandResponse, String> {
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let _guard = InflightGuard { inflight: self.inflight.clone(), last_user_ms: self.last_user_ms.clone() };
+        self.send_command(command.into(), command_timeout).await
+    }
+
+    async fn send_command(&self, command: String, command_timeout: Duration) -> Result<CommandResponse, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ManagerRequest::Command(CommandRequest {
-                command: command.into(),
+                command,
                 timeout: command_timeout,
                 reply: reply_tx,
             }))
@@ -161,6 +205,8 @@ pub fn spawn(config: Config, state: Arc<RwLock<DeviceState>>) -> SerialHandle {
         tx,
         events: events.clone(),
         default_timeout: config.command_timeout,
+        inflight: Arc::new(AtomicUsize::new(0)),
+        last_user_ms: Arc::new(AtomicU64::new(0)),
     };
     tokio::spawn(serial_manager(config, state, rx, events));
     handle
